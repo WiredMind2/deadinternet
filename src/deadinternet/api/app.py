@@ -232,6 +232,18 @@ class ReversalIn(BaseModel):
     note: str
 
 
+class SettingIn(BaseModel):
+    # US-044: strict int — a bool, float, or numeric string is a
+    # non-integer and never reaches the store; FastAPI answers 422 from
+    # this field before the route runs. ge=0 refuses negative caps too.
+    value: int = Field(strict=True, ge=0)
+
+
+# US-044: the allowlist of settings a client may write. The GET side is
+# already served by /catalog (render_cap today).
+_SETTING_KEYS = frozenset({"render_cap"})
+
+
 class _ThreadSafeStore:
     """Serialize store calls and let FastAPI's worker threads use the file.
 
@@ -262,7 +274,11 @@ def _share_sqlite(store) -> None:
     if path is None or conn is None or str(path) == ":memory:":
         return
     conn.close()
-    shared = sqlite3.connect(str(path), check_same_thread=False)
+    # Keep the raised busy timeout Store opened with (US-042 review): this
+    # reopened connection is the one the apps actually use, and without it
+    # the admin side would quietly fall back to SQLite's 5s default under
+    # public-app contention.
+    shared = sqlite3.connect(str(path), check_same_thread=False, timeout=30.0)
     shared.row_factory = sqlite3.Row
     store._conn = shared
 
@@ -338,6 +354,25 @@ def create_app(
         """US-039: the duplicate-code upgrade names what it renamed, so a
         published link carrying an old code is never silently re-credited."""
         return store.get_setting("tracking_code_renames") or []
+
+    @app.get("/export")
+    def export_lab():
+        """US-041: one JSON document of every table, enough to rebuild a
+        fresh lab. export_rows is an allowlisted read-only dump; the route
+        adds no SQL of its own."""
+        if store.path != ":memory:" and not Path(store.path).exists():
+            raise HTTPException(status_code=503, detail="the lab database file is missing")
+        return store.export_all()
+
+    @app.put("/settings/{key}")
+    def put_setting(key: str, body: SettingIn):
+        """US-044: the settings surface is an allowlist, never a generic
+        key-value writer. An unknown key is 404, so a typo cannot mint a
+        new setting; render_cap is the one key today."""
+        if key not in _SETTING_KEYS:
+            raise HTTPException(status_code=404, detail=f"unknown setting {key}")
+        store.set_setting(key, body.value)
+        return {"key": key, "value": store.get_setting(key)}
 
     @app.post("/themes")
     def create_theme(body: ThemeIn):
@@ -815,18 +850,23 @@ def _publications(store) -> list[Publication]:
         return rows
 
 
-def _views_for(store, experiment_id: str) -> int:
+def _views_for(store, experiment_id: str) -> int | None:
     """Sum the latest snapshot views of every publication of one
     experiment. A latest snapshot with absent views is "not measured"
-    (US-038) and contributes nothing."""
+    (US-038) and contributes nothing. An experiment where nothing was
+    measured serves None (US-047): /results then carries null, which the
+    dashboard renders "—", instead of a false measured zero. An explicit
+    0 snapshot stays a measured zero."""
     total = 0
+    measured = False
     for publication in store.list_publications(experiment_id):
         snapshots = store.list_snapshots(publication.id)
         if snapshots:
             views = snapshots[-1]["views"]
             if views is not None:
                 total += int(views)
-    return total
+                measured = True
+    return total if measured else None
 
 
 def _clicks_window(store, experiment: Experiment) -> int:

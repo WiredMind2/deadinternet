@@ -1200,7 +1200,7 @@ def test_results_report_views_from_the_latest_snapshots(tmp_path):
         rows = client.get("/results").json()
     by_id = {row["id"]: row for row in rows}
     assert by_id["exp-views"]["views"] == 250
-    assert by_id["exp-plain"]["views"] == 0
+    assert by_id["exp-plain"]["views"] is None
 
 
 def test_unknown_niche_and_a_draft_render_are_refused(tmp_path):

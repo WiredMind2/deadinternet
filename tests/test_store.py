@@ -1,6 +1,9 @@
 import json
 import sqlite3
+import threading
+import time
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -949,3 +952,352 @@ def test_a_failed_click_log_insert_rolls_the_counter_back(tmp_path):
         store.add_click("abc")
     assert store.get_experiment("exp-1").clicks == 0
     assert store.list_click_times("exp-1") == []
+
+
+class _SecondBoot(Store):
+    """A second process's connection during a boot race: everything except
+    Store.__init__ (whose migrations are the thing under test), so a
+    migration can be driven on it directly."""
+
+    def __init__(self, conn):
+        self._conn = conn
+
+
+class _RecordingConnection(sqlite3.Connection):
+    """Remembers the SQL it runs, so a test can pin which statement a
+    migration opens with."""
+
+    statements: list[str] = []
+
+    def execute(self, sql, *args):
+        _RecordingConnection.statements.append(" ".join(sql.split()))
+        return super().execute(sql, *args)
+
+
+_LOCKED_MIGRATIONS = (
+    "_ensure_click_log",
+    "_ensure_unique_tracking_codes",
+    "_ensure_snapshot_time_order",
+    "_ensure_tracking_code_index",
+    "_ensure_click_audit",
+)
+
+
+def test_every_migration_opens_with_the_write_lock_not_its_first_read(tmp_path):
+    """US-048, mechanism level: each migration's first statement is
+    BEGIN IMMEDIATE. The old shape read in autocommit first, so two
+    processes booting together could both read the same pre-migration
+    state and both write it."""
+    path = tmp_path / "lab.sqlite"
+    _store(path)  # a normal boot creates the schema the migrations read
+    conn = sqlite3.connect(str(path), factory=_RecordingConnection)
+    conn.row_factory = sqlite3.Row
+    boot = _SecondBoot(conn)
+    try:
+        for name in _LOCKED_MIGRATIONS:
+            _RecordingConnection.statements.clear()
+            getattr(Store, name)(boot)
+            assert _RecordingConnection.statements[0] == "BEGIN IMMEDIATE", name
+    finally:
+        conn.close()
+
+
+def test_two_boots_backfill_the_click_log_exactly_once(tmp_path):
+    """US-048: the backfill's read and write are one unit under the write
+    lock. A second process booting alongside one that is mid-backfill
+    waits, then reads the settled state — it cannot read the same
+    pre-backfill state and insert the synthetic rows a second time."""
+    store = _store(tmp_path / "race.sqlite")
+    store.insert_experiment(_faceless(clicks=5, revenue_cents=0))
+    # Reset to the state both boots would race on: a counter the log
+    # knows nothing about yet.
+    store._conn.execute("DELETE FROM clicks")
+    store._conn.commit()
+
+    # Process A: mid-backfill — rows inserted, commit pending.
+    conn_a = sqlite3.connect(str(tmp_path / "race.sqlite"), timeout=10.0, check_same_thread=False)
+    held = threading.Event()
+
+    def process_a():
+        conn_a.execute("BEGIN IMMEDIATE")
+        conn_a.executemany(
+            "INSERT INTO clicks (tracking_code, experiment_id, created_at) VALUES (?, ?, ?)",
+            [("aff-face", "exp-face", "2026-12-01T00:00:00+00:00")] * 5,
+        )
+        held.set()
+        time.sleep(0.8)
+        conn_a.commit()
+        conn_a.close()
+
+    worker = threading.Thread(target=process_a)
+    worker.start()
+    assert held.wait(timeout=10)
+
+    # Process B: boots while A holds the write lock.
+    conn_b = sqlite3.connect(str(tmp_path / "race.sqlite"), timeout=10.0)
+    conn_b.row_factory = sqlite3.Row
+    boot_b = _SecondBoot(conn_b)
+    Store._ensure_click_log(boot_b)  # waits out A's commit, then reads
+    worker.join(timeout=10)
+
+    rows = conn_b.execute("SELECT COUNT(*) AS n FROM clicks").fetchone()["n"]
+    assert rows == 5
+    assert len(store.list_click_times("exp-face")) == 5
+    assert store.get_experiment("exp-face").clicks == 5
+    conn_b.close()
+
+
+def test_two_boots_rename_duplicate_codes_exactly_once(tmp_path):
+    """US-048: the rename migration's duplicate scan and its renames are
+    one unit under the write lock, so a boot racing alongside one that is
+    mid-rename cannot mint a second rename or double the US-039 log."""
+    path = tmp_path / "race-codes.sqlite"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE niches (id TEXT PRIMARY KEY, name TEXT NOT NULL, language TEXT NOT NULL)"
+    )
+    conn.execute("INSERT INTO niches (id, name, language) VALUES ('history', 'History', 'en')")
+    conn.execute(_LEGACY_EXPERIMENTS_SCHEMA)
+    conn.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    conn.executemany(
+        """
+        INSERT INTO experiments (
+            id, niche_id, hypothesis, hook_id, script, caption, style_json, money_json,
+            status, length_sec, measurement_window_days, language
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        [_legacy_row("exp-first", "abc"), _legacy_row("exp-second", "abc")],
+    )
+    conn.commit()
+    conn.close()
+
+    # Process A: the rename, in flight — money_json updated, log pending.
+    conn_a = sqlite3.connect(str(path), timeout=10.0, check_same_thread=False)
+    conn_a.row_factory = sqlite3.Row
+    held = threading.Event()
+
+    def process_a():
+        conn_a.execute("BEGIN IMMEDIATE")
+        conn_a.execute(
+            "UPDATE experiments SET money_json = json_set(money_json, '$.tracking_code', 'abc-2') "
+            "WHERE id = 'exp-second'"
+        )
+        conn_a.execute(
+            "INSERT INTO settings (key, value) VALUES ('tracking_code_renames', ?)",
+            (
+                json.dumps(
+                    [{"experiment_id": "exp-second", "old_code": "abc", "new_code": "abc-2"}]
+                ),
+            ),
+        )
+        held.set()
+        time.sleep(0.8)
+        conn_a.commit()
+        conn_a.close()
+
+    worker = threading.Thread(target=process_a)
+    worker.start()
+    assert held.wait(timeout=10)
+
+    # Process B: boots while A holds the write lock.
+    conn_b = sqlite3.connect(str(path), timeout=10.0)
+    conn_b.row_factory = sqlite3.Row
+    boot_b = _SecondBoot(conn_b)
+    Store._ensure_unique_tracking_codes(boot_b)  # waits out A's commit
+    worker.join(timeout=10)
+
+    recorded = boot_b.get_setting("tracking_code_renames")
+    assert recorded == [{"experiment_id": "exp-second", "old_code": "abc", "new_code": "abc-2"}]
+    codes = {
+        row["id"]: row["code"]
+        for row in conn_b.execute(
+            "SELECT id, json_extract(money_json, '$.tracking_code') AS code FROM experiments"
+        )
+    }
+    assert codes == {"exp-first": "abc", "exp-second": "abc-2"}
+    conn_b.close()
+
+
+def test_legacy_snapshot_times_are_normalized_and_sort_by_real_time(tmp_path):
+    """US-048: pre-normalization captured_at values (mixed offsets, space
+    separators) are rewritten to canonical UTC Z-form at boot, so history
+    order is true time order and the last row really is the latest — that
+    is the row /results reports as "latest views". A value the clock
+    cannot read keeps its stored form and sorts before every canonical
+    row, at the oldest end, so it can never read as the latest."""
+    path = tmp_path / "legacy-times.sqlite"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        """
+        CREATE TABLE snapshots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            publication_id TEXT NOT NULL,
+            captured_at TEXT NOT NULL,
+            views INTEGER,
+            watch_time_seconds INTEGER,
+            likes INTEGER,
+            comments INTEGER,
+            shares INTEGER
+        )
+        """
+    )
+    conn.executemany(
+        "INSERT INTO snapshots (publication_id, captured_at, views) VALUES (?, ?, ?)",
+        [
+            ("pub-1", "2026-11-02T02:00:00+02:00", 1),  # = 2026-11-02T00:00:00Z
+            ("pub-1", "2026-11-01 23:00:00", 2),  # naive = 2026-11-01T23:00:00Z
+            ("pub-1", "2026-11-02T00:00:00Z", 3),
+            ("pub-1", "yesterday", 4),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    store = _store(path)
+    rows = store.list_snapshots("pub-1")
+    assert [row["captured_at"] for row in rows] == [
+        "yesterday",
+        "2026-11-01T23:00:00Z",
+        "2026-11-02T00:00:00Z",
+        "2026-11-02T00:00:00Z",
+    ]
+    assert [row["views"] for row in rows] == [4, 2, 1, 3]
+    # snapshots[-1] is what /results reports: the true latest, not the
+    # row whose time cannot be read.
+    assert rows[-1]["views"] == 3
+
+    reopened = _store(path)
+    assert reopened.list_snapshots("pub-1") == rows
+
+
+def test_add_snapshot_stores_canonical_time(tmp_path):
+    """US-048: a snapshot the store is handed in any parseable ISO form
+    lands in the same canonical Z-form the API writes, so future rows can
+    never reintroduce the string-order bug."""
+    store = _store(tmp_path / "lab.sqlite")
+    store.add_snapshot("pub-1", "2026-11-02T02:00:00+02:00", 5, None, None, None, None)
+    store.add_snapshot("pub-1", "2026-11-03 00:30:00", 6, None, None, None, None)
+    assert [row["captured_at"] for row in store.list_snapshots("pub-1")] == [
+        "2026-11-02T00:00:00Z",
+        "2026-11-03T00:30:00Z",
+    ]
+
+
+def test_the_tracking_code_index_stays_in_step_with_money_writes(tmp_path):
+    """US-042: code lookups hit the tracking_codes index, not a scan of
+    every experiment. Boot backfills it, insert and save keep it in step,
+    and a money path with no code leaves no row behind."""
+    store = _store(tmp_path / "lab.sqlite")
+    store.insert_experiment(_faceless(clicks=0, revenue_cents=0))
+    assert store.experiment_id_for_code("aff-face") == "exp-face"
+    assert store.experiment_id_for_code("missing") is None
+
+    recoded = replace(
+        _faceless(), money=Affiliate(tracking_code="aff-new", merchant="acme")
+    )
+    store.save_experiment(recoded)
+    assert store.experiment_id_for_code("aff-face") is None
+    assert store.experiment_id_for_code("aff-new") == "exp-face"
+
+    payout = replace(_faceless(), money=PlatformPayout(platform=Platform.youtube))
+    store.save_experiment(payout)
+    assert store.experiment_id_for_code("aff-new") is None
+
+    reopened = _store(tmp_path / "lab.sqlite")
+    assert reopened.experiment_id_for_code("aff-new") is None
+
+
+def test_a_repeat_hit_from_the_same_visitor_is_logged_uncounted(tmp_path):
+    """US-042: the first hit per code+visitor within 30 minutes counts;
+    later ones still log — salted ip hash and user agent, so the dedupe
+    is auditable — but move no counter, and they stay out of the window
+    math so the counter and the counted log agree (US-025)."""
+    store = _store(tmp_path / "lab.sqlite")
+    store.insert_experiment(_faceless(clicks=0, revenue_cents=0))
+    assert store.add_click("aff-face", ip_hash="h1", user_agent="Mozilla/5.0") == 1
+    assert store.add_click("aff-face", ip_hash="h1", user_agent="Mozilla/5.0") == 1
+    assert store.add_click("aff-face", ip_hash="h2", user_agent="Slackbot/2.0") == 2
+    assert store.get_experiment("exp-face").clicks == 2
+    rows = store._conn.execute(
+        "SELECT ip_hash, user_agent, counted FROM clicks ORDER BY id"
+    ).fetchall()
+    assert [tuple(row) for row in rows] == [
+        ("h1", "Mozilla/5.0", 1),
+        ("h1", "Mozilla/5.0", 0),
+        ("h2", "Slackbot/2.0", 1),
+    ]
+    assert len(store.list_click_times("exp-face")) == 2
+
+
+def test_a_hit_after_the_dedupe_window_counts_again(tmp_path):
+    """US-042: the 30-minute dedupe window is measured from the visitor's
+    previous hit; once it lapses, the next hit from the same visitor
+    counts again."""
+    store = _store(tmp_path / "lab.sqlite")
+    store.insert_experiment(_faceless(clicks=0, revenue_cents=0))
+    store.add_click("aff-face", ip_hash="h1", user_agent="Mozilla/5.0")
+    stale = (datetime.now(timezone.utc) - timedelta(minutes=31)).isoformat()
+    store._conn.execute("UPDATE clicks SET created_at = ? WHERE ip_hash = 'h1'", (stale,))
+    store._conn.commit()
+    assert store.add_click("aff-face", ip_hash="h1", user_agent="Mozilla/5.0") == 2
+
+
+def test_a_boot_persists_one_click_salt_and_reopens_keep_it(tmp_path):
+    """US-042: the salt is generated once per lab and stored in settings;
+    a later boot keeps it, or every stored ip hash would go stale."""
+    path = tmp_path / "salt.sqlite"
+    store = _store(path)
+    first = store.click_salt
+    assert first
+    assert store.get_setting("click_ip_salt") == first
+    reopened = _store(path)
+    assert reopened.click_salt == first
+
+
+def test_the_store_opens_the_file_in_wal_with_a_raised_busy_timeout(tmp_path):
+    """US-042: WAL survives the connection reopen the apps do (it lives in
+    the file), and the raised busy timeout lets a click wait out admin-app
+    contention instead of failing at SQLite's 5s default."""
+    store = _store(tmp_path / "wal.sqlite")
+    assert store._conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    assert store._conn.execute("PRAGMA busy_timeout").fetchone()[0] == 30000
+
+
+def test_the_dedupe_lookup_uses_an_index_not_a_scan(tmp_path):
+    """US-042 review: the per-hit dedupe query filters (tracking_code,
+    ip_hash, created_at) inside the write lock on every public hit, so an
+    index must exist for it and the planner must use it."""
+    store = _store(tmp_path / "lab.sqlite")
+    names = {
+        row["name"]
+        for row in store._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index'"
+        ).fetchall()
+    }
+    assert "clicks_dedupe" in names
+    plan = store._conn.execute(
+        "EXPLAIN QUERY PLAN SELECT 1 FROM clicks "
+        "WHERE tracking_code = 'c' AND ip_hash = 'h' AND created_at >= 'x' LIMIT 1"
+    ).fetchall()
+    assert any("clicks_dedupe" in row[3] for row in plan)
+
+
+def test_a_locked_write_recovers_from_a_leaked_open_transaction(tmp_path):
+    """US-048 review: a legacy-path write that failed on a busy database
+    after its implicit BEGIN leaves the transaction open; the next locked
+    unit must roll that back and proceed instead of wedging every later
+    write with "cannot start a transaction within a transaction"."""
+    store = _store(tmp_path / "lab.sqlite")
+    store.insert_experiment(_faceless(clicks=0, revenue_cents=0))
+    # Simulate the leak: an open transaction with pending work, no commit.
+    store._conn.execute("BEGIN")
+    store._conn.execute(
+        "INSERT INTO clicks (tracking_code, experiment_id, created_at) VALUES (?, ?, ?)",
+        ("aff-face", "exp-face", "2026-12-01T00:00:00+00:00"),
+    )
+    assert store._conn.in_transaction
+    assert store.add_click("aff-face") == 1
+    assert not store._conn.in_transaction
+    # The leaked row went with the rollback; the counted click is the only one.
+    rows = store._conn.execute("SELECT counted FROM clicks ORDER BY id").fetchall()
+    assert [row["counted"] for row in rows] == [1]

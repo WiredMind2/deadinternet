@@ -753,12 +753,17 @@ function RevenuePanel({ experiment, onChanged }) {
                               onChange={(event) => setReverseNote(event.target.value)}
                               onKeyDown={(event) => {
                                 // Enter must confirm the reversal, not submit
-                                // the payout form this row lives in.
+                                // the payout form this row lives in. A second
+                                // Enter while one reversal is in flight is
+                                // ignored (US-047): it used to double-POST and
+                                // paint a misleading "already reversed" 409
+                                // after a success.
                                 if (event.key === "Enter") {
                                   event.preventDefault();
-                                  reverseEntry(entry);
+                                  if (!busy) reverseEntry(entry);
                                 }
                               }}
+                              disabled={Boolean(busy)}
                               spellCheck={false}
                             />
                             <button
@@ -1161,6 +1166,11 @@ function Post({ experiments, selectedId, onSelect, onChanged, loadError }) {
   const [error, setError] = useState("");
   const [snapshotVersion, setSnapshotVersion] = useState(0);
   const [windowBlocked, setWindowBlocked] = useState(false);
+  // Sequenced like loadExperiments (US-047): only the latest fetch for
+  // the current selection may write forms, and a Send or Save-URL bump
+  // invalidates any fetch still in flight when it starts, so a stale
+  // GET can never overwrite the newer publication row.
+  const pubLoadSeqRef = useRef(0);
 
   useEffect(() => {
     setError("");
@@ -1169,10 +1179,10 @@ function Post({ experiments, selectedId, onSelect, onChanged, loadError }) {
 
   useEffect(() => {
     if (!selected?.id) return undefined;
-    let cancelled = false;
+    const seq = ++pubLoadSeqRef.current;
     api(`/experiments/${encodeURIComponent(selected.id)}/publications`)
       .then((data) => {
-        if (cancelled) return;
+        if (seq !== pubLoadSeqRef.current) return;
         const list = unwrapList(data);
         setForms((current) => {
           const existing = current[selected.id] || {
@@ -1181,16 +1191,24 @@ function Post({ experiments, selectedId, onSelect, onChanged, loadError }) {
             youtube: emptyPlatformRow(),
           };
           const next = { ...existing };
+          // The list arrives oldest-first. The newest row per platform
+          // wins the pick (US-040) and prefills account_id and URL
+          // (US-047): the old first-wins pass could prefill a
+          // manual_needed save with an older posted row's URL — a save
+          // that 409s on the unique url. Values the operator already
+          // typed still win over the fetch.
+          const picked = {};
           for (const publication of list) {
             const platform = publication.platform;
             if (!next[platform]) continue;
+            picked[platform] = publication;
+          }
+          for (const publication of Object.values(picked)) {
+            const platform = publication.platform;
             next[platform] = {
               ...next[platform],
               account_id: next[platform].account_id || publication.account_id || "",
               url: next[platform].url || publication.post_url || "",
-              // The list arrives oldest-first, so the newest row wins the
-              // pick (US-040): a stale manual_needed attempt can no longer
-              // hide the posted one's snapshot form and history.
               publication,
             };
           }
@@ -1198,10 +1216,11 @@ function Post({ experiments, selectedId, onSelect, onChanged, loadError }) {
         });
       })
       .catch((err) => {
-        if (!cancelled) setError(errorMessage(err));
+        if (seq !== pubLoadSeqRef.current) return;
+        setError(errorMessage(err));
       });
     return () => {
-      cancelled = true;
+      pubLoadSeqRef.current += 1;
     };
   }, [selected?.id]);
 
@@ -1235,6 +1254,10 @@ function Post({ experiments, selectedId, onSelect, onChanged, loadError }) {
       setError("account_id is required.");
       return;
     }
+    // The POST response itself carries the new publication; a
+    // selection-time GET still in flight is older than this intent and
+    // must not land after it (US-047).
+    pubLoadSeqRef.current += 1;
     setBusy(platform);
     setError("");
     setWindowBlocked(false);
@@ -1280,6 +1303,10 @@ function Post({ experiments, selectedId, onSelect, onChanged, loadError }) {
       setError("Enter the post URL, starting with http:// or https://.");
       return;
     }
+    // Same stale-fetch guard as send(): the saved URL lands in local
+    // state from the POST response, and an older GET must not revert it
+    // (US-047).
+    pubLoadSeqRef.current += 1;
     setBusy(`${platform}-url`);
     setError("");
     setWindowBlocked(false);
@@ -1636,16 +1663,22 @@ function Results() {
                   <dt>clicks in window</dt>
                   <dd>{show(row.clicks_window)}</dd>
                 </div>
-                {views !== undefined ? (
-                  <div>
-                    <dt>views</dt>
-                    <dd>{show(views)}</dd>
-                  </div>
-                ) : null}
+                {/* /results serves null for an experiment nothing
+                    measured (US-047); it reads "—" like the snapshot
+                    table (US-038), never a measured 0. */}
+                <div>
+                  <dt>views</dt>
+                  <dd>{show(views)}</dd>
+                </div>
               </dl>
               {changed.length > 0 ? (
                 <p className="meta">
                   changed: <span className="mono">{changed.join(", ")}</span>
+                </p>
+              ) : null}
+              {Array.isArray(row.parent_ids) && row.parent_ids.length > 0 ? (
+                <p className="meta">
+                  parents: <span className="mono">{row.parent_ids.join(", ")}</span>
                 </p>
               ) : null}
               {below ? (
@@ -1795,6 +1828,7 @@ function Proposals({ drafts, setDrafts, onAccepted }) {
 function Catalog({ onBuilt }) {
   const [hints, setHints] = useState({ themes: [], niches: [], voices: [], presenters: [], hooks: [], offers: [] });
   const [renderCap, setRenderCap] = useState(8);
+  const [renderCapInput, setRenderCapInput] = useState("");
   const [catalogMissing, setCatalogMissing] = useState(false);
   const [draftLength, setDraftLength] = useState(45);
   const [themeId, setThemeId] = useState("");
@@ -1815,7 +1849,13 @@ function Catalog({ onBuilt }) {
     try {
       const data = await api("/catalog");
       setHints(normalizeCatalog(data));
-      setRenderCap(Number(data.render_cap) || 8);
+      // A stored cap of 0 is a real cap (render nothing today); only a
+      // missing or unparseable value falls back to the default 8
+      // (US-044: the line must show the stored value).
+      const cap = Number(data.render_cap);
+      const shown = Number.isFinite(cap) ? cap : 8;
+      setRenderCap(shown);
+      setRenderCapInput(String(shown));
       setCatalogMissing(false);
     } catch (err) {
       if (err.status === 404) {
@@ -1823,6 +1863,29 @@ function Catalog({ onBuilt }) {
         return;
       }
       setError(errorMessage(err));
+    }
+  }
+
+  async function saveRenderCap() {
+    const raw = String(renderCapInput ?? "").trim();
+    const value = Number(raw);
+    if (!raw || !Number.isInteger(value) || value < 0) {
+      setError("Render cap must be a whole number, zero or more.");
+      return;
+    }
+    setBusy("cap");
+    setError("");
+    try {
+      await api("/settings/render_cap", {
+        method: "PUT",
+        body: JSON.stringify({ value }),
+      });
+      await loadCatalog();
+      await onBuilt(`Saved the daily render cap: ${value}.`);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy("");
     }
   }
 
@@ -2032,6 +2095,22 @@ function Catalog({ onBuilt }) {
         Daily render cap is <strong>{renderCap}</strong>. The starter grid writes drafts only, at{" "}
         <strong>{starterSeconds}</strong> seconds.
       </p>
+      <div className="filters">
+        <div className="filter">
+          <label htmlFor="render-cap">New daily render cap</label>
+          <input
+            id="render-cap"
+            type="number"
+            min="0"
+            step="1"
+            value={renderCapInput}
+            onChange={(event) => setRenderCapInput(event.target.value)}
+          />
+        </div>
+        <button type="button" onClick={saveRenderCap} disabled={busy === "cap"}>
+          Save render cap
+        </button>
+      </div>
       {kind === "platform_payout" && platform === "tiktok" ? (
         <p>TikTok Creator Rewards needs a video longer than 60 seconds, so these drafts are 75 seconds.</p>
       ) : null}

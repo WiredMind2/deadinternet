@@ -183,4 +183,4 @@ def test_results_do_not_count_views_the_latest_snapshot_left_absent(tmp_path):
             == 200
         )
         rows = client.get("/results").json()
-    assert rows[0]["views"] == 0
+    assert rows[0]["views"] is None
