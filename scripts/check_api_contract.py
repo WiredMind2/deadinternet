@@ -222,16 +222,19 @@ def prefix_matches(route: str, prefix: str) -> bool:
     return route == prefix or route.startswith(prefix + "/")
 
 
-def main() -> int:
-    routes = backend_routes()
-    dashboard = dashboard_references(DASHBOARD.read_text(encoding="utf-8"))
-    prefixes = proxy_prefixes(VITE_CONFIG.read_text(encoding="utf-8"))
+def check(
+    routes: list[tuple[str, set[str]]],
+    dashboard: dict[str, set[str | None]],
+    prefixes: list[str],
+) -> tuple[list[str], list[str]]:
+    """Apply the contract rules to already-collected inputs.
 
-    print(f"dashboard references: {len(dashboard)} distinct paths in {DASHBOARD.name}")
-    print(f"vite proxy prefixes:  {len(prefixes)} in {VITE_CONFIG.name}")
-    print(f"backend routes:       {len(routes)} served by create_app (docs routes excluded)")
-
+    Returns (ok lines, failures) in print order, so main() and the pytest
+    suite (US-049) run the exact same rules: the suite feeds fixture
+    dashboard/vite texts through here instead of re-implementing them.
+    """
     failures: list[str] = []
+    oks: list[str] = []
     for reference in sorted(dashboard):
         methods = dashboard[reference]
         matched = [(path, served) for path, served in routes if route_matches(path, reference)]
@@ -248,13 +251,13 @@ def main() -> int:
                 )
         label = "/".join(sorted(declared)) if declared else "any method"
         detail = "; ".join(f"{path} serves {sorted(served)}" for path, served in sorted(matched))
-        print(f"  ok [{label}] {reference} -> {detail}")
+        oks.append(f"  ok [{label}] {reference} -> {detail}")
     for prefix in sorted(prefixes):
         matched = [path for path, _served in routes if prefix_matches(path, prefix)]
         if not matched:
             failures.append(f"vite proxies {prefix} but no backend route starts with it")
             continue
-        print(f"  ok proxy {prefix} -> {matched[0]}{'...' if len(matched) > 1 else ''}")
+        oks.append(f"  ok proxy {prefix} -> {matched[0]}{'...' if len(matched) > 1 else ''}")
     for reference in sorted(dashboard):
         covering = [
             prefix for prefix in prefixes
@@ -266,7 +269,22 @@ def main() -> int:
                 f"(the dev server cannot forward it to the backend)"
             )
         else:
-            print(f"  ok covered {reference} via {covering[0]}")
+            oks.append(f"  ok covered {reference} via {covering[0]}")
+    return oks, failures
+
+
+def main() -> int:
+    routes = backend_routes()
+    dashboard = dashboard_references(DASHBOARD.read_text(encoding="utf-8"))
+    prefixes = proxy_prefixes(VITE_CONFIG.read_text(encoding="utf-8"))
+
+    print(f"dashboard references: {len(dashboard)} distinct paths in {DASHBOARD.name}")
+    print(f"vite proxy prefixes:  {len(prefixes)} in {VITE_CONFIG.name}")
+    print(f"backend routes:       {len(routes)} served by create_app (docs routes excluded)")
+
+    oks, failures = check(routes, dashboard, prefixes)
+    for line in oks:
+        print(line)
 
     if failures:
         print("\nAPI contract broken:")

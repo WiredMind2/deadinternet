@@ -53,7 +53,7 @@ index and `archive/` before minting a new one.
 | US-046 | CI runs where the operator works | 3 | In progress |
 | US-047 | Post tab coherence and honest readouts | 5 | Done |
 | US-048 | Migrations hold the write lock and legacy snapshots sort truly | 3 | Done |
-| US-049 | Close the wave-4 test debts | 5 | Ready |
+| US-049 | Close the wave-4 test debts | 5 | Done |
 
 ## Retired ids
 
@@ -223,8 +223,15 @@ index, and the admin app's busy timeout. Accepted and documented: the
 IP salt ships beside the hashes in exports/backups (treat exports as
 sensitive; salted IPv4 hashes are brute-forceable), and the live lab
 holds no pre-US-024 unsafe tracking codes (checked 2026-12-06). US-049
-carries the remaining test debts (contract rules as pytest, generic
-fuzz AST ban, backup-under-writer, first web tests).
+closed the remaining test debts in the same session: the contract
+rules run as a pytest suite (16 tests, each drift mode proven to fail
+on a broken fixture), a generic AST ban protects every fuzz/*.py from
+the real lab tree, a backup taken under an open WAL writer captures the
+committed work and excludes the uncommitted, and web/ gained its first
+test rig (vitest + jsdom, 8 tests over the extracted Post merge/prefill
+helper, the reversal form's busy-guard, and the rendered Catalog cap
+panel; the App.jsx extraction changed nothing — same behavior, build
+green). The suite stands at 405 passing / 95.55% coverage.
 
 ## Collisions
 
