@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import secrets
 import sqlite3
-from datetime import datetime, timezone
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -154,7 +156,32 @@ CREATE TABLE IF NOT EXISTS clicks (
 );
 
 CREATE INDEX IF NOT EXISTS clicks_experiment ON clicks (experiment_id);
+
+CREATE TABLE IF NOT EXISTS tracking_codes (
+    tracking_code TEXT PRIMARY KEY,
+    experiment_id TEXT NOT NULL UNIQUE
+);
 """
+
+# US-041: every table GET /export serves, in rebuild order. The allowlist
+# keeps export_rows a read-only dump of known tables, like _ids above.
+_EXPORT_TABLES = (
+    "themes",
+    "niches",
+    "presenters",
+    "voices",
+    "offers",
+    "accounts",
+    "hooks",
+    "settings",
+    "experiments",
+    "render_starts",
+    "publications",
+    "snapshots",
+    "revenue_ledger",
+    "clicks",
+    "tracking_codes",
+)
 
 
 def _dump_style(style: Style) -> str:
@@ -249,6 +276,36 @@ def _load_parent_ids(payload: str | None) -> tuple[str, ...]:
     return tuple(str(item) for item in json.loads(payload))
 
 
+# US-042: one click per visitor per code per half hour counts; later hits
+# from the same visitor still redirect and land in the log uncounted.
+_DEDUPE_WINDOW = timedelta(minutes=30)
+
+
+def _parse_iso(value: str) -> datetime | None:
+    """The one parse the API (api.app._parse_iso) applies to stored
+    timestamps, copied rather than imported so the store layer does not
+    pull FastAPI in. A value without an offset reads as UTC."""
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _canonical_time(moment: datetime) -> str:
+    """Whole-second UTC Z-form — the shape the API writes for new
+    snapshots (api.app's /snapshots route), so ORDER BY captured_at is
+    true time order."""
+    return (
+        moment.astimezone(timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
 def _experiment_values(experiment: Experiment) -> tuple:
     return (
         experiment.id,
@@ -334,8 +391,16 @@ class Store:
         self.path = path
         if path != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(path, check_same_thread=False)
+        # The raised busy timeout lets the admin and public processes queue
+        # on one file through a simultaneous boot (US-048) or a click burst
+        # instead of failing at SQLite's 5s default.
+        self._conn = sqlite3.connect(path, check_same_thread=False, timeout=30.0)
         self._conn.row_factory = sqlite3.Row
+        if path != ":memory:":
+            # WAL is a property of the file, so the reopened connections the
+            # apps use (api.app._share_sqlite) stay in it too: readers no
+            # longer block the other process's writer.
+            self._conn.execute("PRAGMA journal_mode=WAL")
         self._migrate_legacy_niches()
         self._conn.executescript(_SCHEMA)
         self._ensure_board_hash()
@@ -345,14 +410,54 @@ class Store:
         self._ensure_click_log()
         self._ensure_reversal_link()
         self._ensure_nullable_snapshot_counts()
+        self._ensure_snapshot_time_order()
+        self._ensure_tracking_code_index()
+        self._ensure_click_audit()
+        self._ensure_click_salt()
+
+    @contextmanager
+    def _locked_write(self):
+        """One read+write unit under SQLite's write lock (US-048).
+
+        Python's sqlite3 legacy transaction control opens the transaction
+        at the first DML statement, so a plain `with self._conn:` block
+        runs its reads in autocommit first. Two processes booting together
+        against one file would both read the same pre-migration state and
+        both write it. BEGIN IMMEDIATE takes the write lock before the
+        first read instead: the second process waits out the first's
+        commit and then reads the settled state. Never call _write or
+        set_setting inside — they commit the transaction themselves.
+
+        A transaction already open at entry is rolled back first (review
+        fix): a legacy-path write (execute + commit) that failed on
+        SQLITE_BUSY after its implicit BEGIN leaves the transaction open,
+        and without this rollback every later locked unit would die on
+        "cannot start a transaction within a transaction". The abandoned
+        unit's uncommitted work is discarded with it — it was already
+        given up by whatever failed.
+        """
+        if self._conn.in_transaction:
+            self._conn.rollback()
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield self._conn
+        except BaseException:
+            self._conn.rollback()
+            raise
+        else:
+            self._conn.commit()
 
     def _ensure_click_log(self) -> None:
         """US-025: the counter and the log must agree. Clicks recorded before
         the log existed have no rows; each missing row is backfilled as one
         synthetic click stamped at migration time, so the counter always
-        equals the log count without touching the counter. Idempotent."""
-        stamp = datetime.now(timezone.utc).isoformat()
-        with self._conn:
+        equals the log count without touching the counter. The read and the
+        backfill are one unit under the write lock (US-048): a second
+        process booting alongside waits and sees the first's rows instead
+        of reading the same pre-backfill state and double-inserting.
+        Idempotent."""
+        with self._locked_write():
+            stamp = datetime.now(timezone.utc).isoformat()
             for row in self._conn.execute(
                 """
                 SELECT id,
@@ -500,29 +605,32 @@ class Store:
         new duplicate at the store level. An empty code means "no tracking"
         and never takes part. Each rename is recorded under the
         `tracking_code_renames` settings key (US-039) so the upgrade never
-        silently re-credits a published /r/{old} link.
+        silently re-credits a published /r/{old} link. The duplicate scan
+        and the renames are one unit under the write lock (US-048): two
+        processes booting together cannot both read the duplicates and mint
+        a second rename or a doubled log entry.
         """
-        rows = self._conn.execute(
-            """
-            SELECT rowid AS rid, id, json_extract(money_json, '$.tracking_code') AS code
-            FROM experiments
-            WHERE json_extract(money_json, '$.tracking_code') IS NOT NULL
-              AND json_extract(money_json, '$.tracking_code') != ''
-            ORDER BY rowid
-            """
-        ).fetchall()
-        taken = {row["code"] for row in rows}
-        kept: set[str] = set()
-        renames: list[tuple[int, str, str, str]] = []
-        for row in rows:
-            code = row["code"]
-            if code in kept:
-                fresh = mint_tracking_code(code, taken)
-                taken.add(fresh)
-                renames.append((row["rid"], row["id"], code, fresh))
-                continue
-            kept.add(code)
-        with self._conn:
+        with self._locked_write():
+            rows = self._conn.execute(
+                """
+                SELECT rowid AS rid, id, json_extract(money_json, '$.tracking_code') AS code
+                FROM experiments
+                WHERE json_extract(money_json, '$.tracking_code') IS NOT NULL
+                  AND json_extract(money_json, '$.tracking_code') != ''
+                ORDER BY rowid
+                """
+            ).fetchall()
+            taken = {row["code"] for row in rows}
+            kept: set[str] = set()
+            renames: list[tuple[int, str, str, str]] = []
+            for row in rows:
+                code = row["code"]
+                if code in kept:
+                    fresh = mint_tracking_code(code, taken)
+                    taken.add(fresh)
+                    renames.append((row["rid"], row["id"], code, fresh))
+                    continue
+                kept.add(code)
             for rid, _experiment_id, _old, fresh in renames:
                 self._conn.execute(
                     """
@@ -554,6 +662,127 @@ class Store:
                 WHERE json_extract(money_json, '$.tracking_code') IS NOT NULL
                   AND json_extract(money_json, '$.tracking_code') != ''
                 """
+            )
+
+    def _ensure_snapshot_time_order(self) -> None:
+        """US-048: legacy captured_at values sort as raw strings, so mixed
+        offsets and space separators misorder the history and leave the
+        latest snapshot — the /results "latest views" — stale. Every
+        parseable value is rewritten to the canonical UTC Z-form the API
+        writes for new snapshots, which sorts lexicographically in true
+        time order. A value that cannot be parsed keeps its stored form —
+        no knowable time may be invented for it — and list_snapshots sorts
+        such rows before every canonical row, at the oldest end of the
+        history, so one of them can never read as the latest. The read and
+        the rewrite are one unit under the write lock (US-048). Idempotent."""
+        with self._locked_write():
+            rows = self._conn.execute(
+                "SELECT id, captured_at FROM snapshots"
+            ).fetchall()
+            updates = []
+            for row in rows:
+                parsed = _parse_iso(row["captured_at"])
+                if parsed is None:
+                    continue
+                canonical = _canonical_time(parsed)
+                if canonical != row["captured_at"]:
+                    updates.append((canonical, row["id"]))
+            if updates:
+                self._conn.executemany(
+                    "UPDATE snapshots SET captured_at = ? WHERE id = ?", updates
+                )
+
+    def _ensure_tracking_code_index(self) -> None:
+        """US-042: code lookups resolve through the tracking_codes table —
+        one row per code, kept in step by insert_experiment and
+        save_experiment on every money write. Boot rebuilds it from
+        money_json under the write lock, so a file upgraded from before the
+        table existed is backfilled and any drift is healed; the US-024
+        dedupe has already made the codes unique, so the rebuild cannot
+        clash. Idempotent."""
+        with self._locked_write():
+            self._conn.execute("DELETE FROM tracking_codes")
+            self._conn.execute(
+                """
+                INSERT INTO tracking_codes (tracking_code, experiment_id)
+                SELECT json_extract(money_json, '$.tracking_code'), id
+                FROM experiments
+                WHERE json_extract(money_json, '$.tracking_code') IS NOT NULL
+                  AND json_extract(money_json, '$.tracking_code') != ''
+                """
+            )
+
+    def _ensure_click_audit(self) -> None:
+        """US-042: the dedupe needs a salted visitor hash and the user agent
+        on every log row, and an uncounted hit must be visible as such.
+        Legacy rows read back with no hash or agent and counted=1, so every
+        pre-existing row keeps its meaning. Column checks run inside the
+        write lock (US-048): two processes booting together cannot both
+        ALTER the same column. Idempotent.
+
+        The dedupe index is created here rather than in _SCHEMA because the
+        legacy columns it names do not exist until the ALTERs above have
+        run — _SCHEMA executes before them, so an index there would fail
+        every legacy boot with "no such column: ip_hash".
+        """
+        with self._locked_write():
+            columns = self._column_names("clicks")
+            if not columns:
+                return
+            if "ip_hash" not in columns:
+                self._conn.execute("ALTER TABLE clicks ADD COLUMN ip_hash TEXT")
+            if "user_agent" not in columns:
+                self._conn.execute("ALTER TABLE clicks ADD COLUMN user_agent TEXT")
+            if "counted" not in columns:
+                self._conn.execute(
+                    "ALTER TABLE clicks ADD COLUMN counted INTEGER NOT NULL DEFAULT 1"
+                )
+            # The per-hit dedupe query filters (tracking_code, ip_hash,
+            # created_at) inside the write lock on every public hit; the
+            # index keeps that a seek instead of a full scan of the log.
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS clicks_dedupe
+                ON clicks (tracking_code, ip_hash, created_at)
+                """
+            )
+
+    def _ensure_click_salt(self) -> None:
+        """US-042: the public app hashes visitor IPs with a per-lab random
+        salt, so the dedupe key is stable across boots without the store
+        ever holding a raw address. Generated once and persisted under the
+        `click_ip_salt` settings key; the boot that finds no salt wins the
+        write lock and mints it, and a boot racing alongside keeps that
+        value instead of writing its own. self.click_salt caches it for the
+        hit path."""
+        salt = self.get_setting("click_ip_salt")
+        if not salt:
+            with self._locked_write():
+                salt = self.get_setting("click_ip_salt")
+                if not salt:
+                    salt = secrets.token_hex(16)
+                    self._conn.execute(
+                        """
+                        INSERT INTO settings (key, value) VALUES (?, ?)
+                        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                        """,
+                        ("click_ip_salt", json.dumps(salt)),
+                    )
+        self.click_salt = salt
+
+    def _sync_tracking_code(self, experiment_id: str, money: Money) -> None:
+        """Point the tracking_codes index at this row's current code, or
+        drop its row when the money path carries none. Called inside the
+        same locked transaction as the money_json write, so the index can
+        never disagree with the experiments table."""
+        code = money.tracking_code if isinstance(money, (Affiliate, OwnOffer)) else None
+        self._conn.execute(
+            "DELETE FROM tracking_codes WHERE experiment_id = ?", (experiment_id,)
+        )
+        if code:
+            self._conn.execute(
+                "INSERT INTO tracking_codes (tracking_code, experiment_id) VALUES (?, ?)",
+                (code, experiment_id),
             )
 
     def upsert_theme(self, id: str, name: str, language: str = "en") -> None:
@@ -692,18 +921,20 @@ class Store:
         return json.loads(row["value"])
 
     def insert_experiment(self, experiment: Experiment) -> None:
-        self._write(
-            """
-            INSERT INTO experiments (
-                id, niche_id, hypothesis, hook_id, script, caption,
-                style_json, money_json, status, length_sec,
-                proposal_id, approved_at, first_posted_at, measurement_window_days,
-                file_path, render_error, language, clicks, revenue_cents, board_hash,
-                parent_ids_json, factor_diffs_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            _experiment_values(experiment),
-        )
+        with self._locked_write():
+            self._conn.execute(
+                """
+                INSERT INTO experiments (
+                    id, niche_id, hypothesis, hook_id, script, caption,
+                    style_json, money_json, status, length_sec,
+                    proposal_id, approved_at, first_posted_at, measurement_window_days,
+                    file_path, render_error, language, clicks, revenue_cents, board_hash,
+                    parent_ids_json, factor_diffs_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                _experiment_values(experiment),
+            )
+            self._sync_tracking_code(experiment.id, experiment.money)
 
     def get_experiment(self, id: str) -> Experiment:
         row = self._conn.execute(
@@ -719,53 +950,55 @@ class Store:
         # record_revenue alone: a save from a stale in-memory copy must
         # never erase them.
         self._require_experiment(experiment.id)
-        self._write(
-            """
-            UPDATE experiments SET
-                niche_id = ?,
-                hypothesis = ?,
-                hook_id = ?,
-                script = ?,
-                caption = ?,
-                style_json = ?,
-                money_json = ?,
-                status = ?,
-                length_sec = ?,
-                proposal_id = ?,
-                approved_at = ?,
-                first_posted_at = ?,
-                measurement_window_days = ?,
-                file_path = ?,
-                render_error = ?,
-                language = ?,
-                board_hash = ?,
-                parent_ids_json = ?,
-                factor_diffs_json = ?
-            WHERE id = ?
-            """,
-            (
-                experiment.niche_id,
-                experiment.hypothesis,
-                experiment.hook_id,
-                experiment.script,
-                experiment.caption,
-                _dump_style(experiment.style),
-                _dump_money(experiment.money),
-                experiment.status.value,
-                experiment.length_sec,
-                experiment.proposal_id,
-                experiment.approved_at,
-                experiment.first_posted_at,
-                experiment.measurement_window_days,
-                experiment.file_path,
-                experiment.render_error,
-                experiment.language,
-                experiment.board_hash,
-                json.dumps(list(experiment.parent_ids)),
-                _dump_factor_diffs(experiment.factor_diffs),
-                experiment.id,
-            ),
-        )
+        with self._locked_write():
+            self._conn.execute(
+                """
+                UPDATE experiments SET
+                    niche_id = ?,
+                    hypothesis = ?,
+                    hook_id = ?,
+                    script = ?,
+                    caption = ?,
+                    style_json = ?,
+                    money_json = ?,
+                    status = ?,
+                    length_sec = ?,
+                    proposal_id = ?,
+                    approved_at = ?,
+                    first_posted_at = ?,
+                    measurement_window_days = ?,
+                    file_path = ?,
+                    render_error = ?,
+                    language = ?,
+                    board_hash = ?,
+                    parent_ids_json = ?,
+                    factor_diffs_json = ?
+                WHERE id = ?
+                """,
+                (
+                    experiment.niche_id,
+                    experiment.hypothesis,
+                    experiment.hook_id,
+                    experiment.script,
+                    experiment.caption,
+                    _dump_style(experiment.style),
+                    _dump_money(experiment.money),
+                    experiment.status.value,
+                    experiment.length_sec,
+                    experiment.proposal_id,
+                    experiment.approved_at,
+                    experiment.first_posted_at,
+                    experiment.measurement_window_days,
+                    experiment.file_path,
+                    experiment.render_error,
+                    experiment.language,
+                    experiment.board_hash,
+                    json.dumps(list(experiment.parent_ids)),
+                    _dump_factor_diffs(experiment.factor_diffs),
+                    experiment.id,
+                ),
+            )
+            self._sync_tracking_code(experiment.id, experiment.money)
 
     def list_experiments(self) -> list[Experiment]:
         rows = self._conn.execute(
@@ -873,7 +1106,12 @@ class Store:
         shares: int | None,
     ) -> None:
         """Insert one snapshot. A count of None is "not measured" and is
-        stored absent (US-038); a real 0 stays a measured 0."""
+        stored absent (US-038); a real 0 stays a measured 0. captured_at is
+        stored in canonical UTC Z-form (US-048) so string order stays time
+        order; a value the clock cannot read is kept as sent and sorts at
+        the oldest end of the history."""
+        parsed = _parse_iso(captured_at)
+        stored = _canonical_time(parsed) if parsed is not None else captured_at
         self._write(
             """
             INSERT INTO snapshots (
@@ -883,7 +1121,7 @@ class Store:
             """,
             (
                 publication_id,
-                captured_at,
+                stored,
                 views,
                 watch_time_seconds,
                 likes,
@@ -893,13 +1131,22 @@ class Store:
         )
 
     def list_snapshots(self, publication_id: str) -> list[dict]:
+        # The canonical Z-form (US-048) sorts lexicographically in true time
+        # order. The GLOB guard splits off any value that is not in that
+        # shape (a legacy row the clock cannot read): such rows sort before
+        # every canonical one, at the oldest end, so snapshots[-1] — the
+        # "latest" the results page reports — is always the newest row with
+        # a knowable time.
         rows = self._conn.execute(
             """
             SELECT publication_id, captured_at, views, watch_time_seconds,
                    likes, comments, shares
             FROM snapshots
             WHERE publication_id = ?
-            ORDER BY captured_at, id
+            ORDER BY (captured_at GLOB
+                      '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z'),
+                     captured_at,
+                     id
             """,
             (publication_id,),
         ).fetchall()
@@ -916,44 +1163,100 @@ class Store:
             for row in rows
         ]
 
-    def add_click(self, tracking_code: str) -> int:
-        """Increment the counter and append one log row in a single transaction.
+    def add_click(
+        self,
+        tracking_code: str,
+        ip_hash: str | None = None,
+        user_agent: str | None = None,
+    ) -> int:
+        """Count one click and append its log row in a single transaction.
 
-        With unique tracking codes the subquery matches exactly one row, so
-        the click credits the video that earned it. If the INSERT throws, the
-        UPDATE rolls back with it instead of waiting in an open transaction
-        for the next write to commit it.
+        The code resolves through the tracking_codes index (US-042), not a
+        scan of every experiment's money_json, and the whole unit — lookup,
+        dedupe check, counter, log row — runs under the write lock. With
+        ip_hash set (the public app's path), a hit from the same visitor on
+        the same code within _DEDUPE_WINDOW still gets its log row for
+        audit (salted hash and user agent) but is marked counted=0 and
+        moves no counter, so the counter always equals the number of
+        counted log rows (US-025). The plain path (the admin app) counts
+        every hit. If the INSERT throws, the counter UPDATE rolls back with
+        it instead of waiting in an open transaction for the next write to
+        commit it.
         """
-        with self._conn:
-            cur = self._conn.execute(
-                """
-                UPDATE experiments
-                SET clicks = clicks + 1
-                WHERE id = (
-                    SELECT id FROM experiments
-                    WHERE json_extract(money_json, '$.tracking_code') = ?
-                    LIMIT 1
-                )
-                RETURNING id, clicks
-                """,
+        with self._locked_write():
+            found = self._conn.execute(
+                "SELECT experiment_id FROM tracking_codes WHERE tracking_code = ?",
                 (tracking_code,),
-            )
-            row = cur.fetchone()
-            if row is None:
+            ).fetchone()
+            if found is None:
                 raise KeyError(tracking_code)
+            experiment_id = found["experiment_id"]
+            now = datetime.now(timezone.utc)
+            counted = 1
+            if ip_hash is not None:
+                cutoff = (now - _DEDUPE_WINDOW).isoformat()
+                recent = self._conn.execute(
+                    """
+                    SELECT 1 FROM clicks
+                    WHERE tracking_code = ? AND ip_hash = ? AND created_at >= ?
+                    LIMIT 1
+                    """,
+                    (tracking_code, ip_hash, cutoff),
+                ).fetchone()
+                if recent is not None:
+                    counted = 0
+            total: int | None = None
+            if counted:
+                cur = self._conn.execute(
+                    """
+                    UPDATE experiments SET clicks = clicks + 1
+                    WHERE id = ?
+                    RETURNING clicks
+                    """,
+                    (experiment_id,),
+                )
+                total = int(cur.fetchone()["clicks"])
             self._conn.execute(
                 """
-                INSERT INTO clicks (tracking_code, experiment_id, created_at)
-                VALUES (?, ?, ?)
+                INSERT INTO clicks (
+                    tracking_code, experiment_id, created_at, ip_hash, user_agent, counted
+                ) VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (tracking_code, row["id"], datetime.now(timezone.utc).isoformat()),
+                (tracking_code, experiment_id, now.isoformat(), ip_hash, user_agent, counted),
             )
-        return int(row["clicks"])
+        if total is None:
+            # An uncounted hit: the counter stands still, and the response
+            # echoes the total as it is.
+            total = int(
+                self._conn.execute(
+                    "SELECT clicks FROM experiments WHERE id = ?", (experiment_id,)
+                ).fetchone()["clicks"]
+            )
+        return total
+
+    def experiment_id_for_code(self, code: str) -> str | None:
+        """The experiment whose money_json carries this tracking code, found
+        through the tracking_codes index (US-042) instead of a scan over
+        every experiment. None when no row holds the code."""
+        row = self._conn.execute(
+            "SELECT experiment_id FROM tracking_codes WHERE tracking_code = ?",
+            (code,),
+        ).fetchone()
+        if row is None:
+            return None
+        return str(row["experiment_id"])
 
     def list_click_times(self, experiment_id: str) -> list[str]:
-        """Timestamps of every logged click for one experiment, oldest first."""
+        """Timestamps of every counted logged click for one experiment,
+        oldest first. Uncounted rows (US-042's dedupe) stay in the log for
+        audit but never enter the window math, so this list and the counter
+        keep agreeing (US-025)."""
         rows = self._conn.execute(
-            "SELECT created_at FROM clicks WHERE experiment_id = ? ORDER BY id",
+            """
+            SELECT created_at FROM clicks
+            WHERE experiment_id = ? AND counted = 1
+            ORDER BY id
+            """,
             (experiment_id,),
         ).fetchall()
         return [row["created_at"] for row in rows]
@@ -1128,3 +1431,18 @@ class Store:
         cur = self._conn.execute(sql, params)
         self._conn.commit()
         return cur
+
+    def export_rows(self, table: str) -> list[dict]:
+        """Every row of one table as JSON-ready dicts (US-041).
+
+        Read-only by construction: the table must be in _EXPORT_TABLES,
+        anything else raises instead of reaching SQL.
+        """
+        if table not in _EXPORT_TABLES:
+            raise ValueError(table)
+        rows = self._conn.execute(f"SELECT * FROM {table}").fetchall()
+        return [dict(row) for row in rows]
+
+    def export_all(self) -> dict[str, list[dict]]:
+        """One rebuildable snapshot of every table (US-041), in schema order."""
+        return {table: self.export_rows(table) for table in _EXPORT_TABLES}

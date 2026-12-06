@@ -45,6 +45,15 @@ index and `archive/` before minting a new one.
 | US-038 | Snapshots honest about gaps | 2 | Done |
 | US-039 | Show which legacy codes the migration renamed | 1 | Done |
 | US-040 | The Post tab never hides the live publication behind a stale one | 1 | Done |
+| US-041 | Back up and export the whole lab | 3 | Done |
+| US-042 | Public clicks count honestly and survive load | 5 | Done |
+| US-043 | The fuzz harnesses never touch the real lab | 1 | Done |
+| US-044 | render_cap has a settings surface | 2 | Done |
+| US-045 | Faceless renders speak with any local engine | 2 | Done |
+| US-046 | CI runs where the operator works | 3 | In progress |
+| US-047 | Post tab coherence and honest readouts | 5 | Done |
+| US-048 | Migrations hold the write lock and legacy snapshots sort truly | 3 | Done |
+| US-049 | Close the wave-4 test debts | 5 | Ready |
 
 ## Retired ids
 
@@ -153,6 +162,67 @@ provider behind `AVATAR_API_KEY` (same env-gated pattern), and platform
 credentials before any auto-posting client — all deliberately deferred
 in the backlog above.
 
+## Wave 4 (2026-12-06)
+
+A fresh hunt over the wave-2/3 landing found no P0/P1 (the money, click,
+ranker, and render paths verified tight end to end); a new claude-opus
+reflexion named what the closed backlog still lacked, and wave 4 landed
+US-041..US-048 with its review folded in:
+
+- US-041: `python -m deadinternet --backup` (SQLite backup API + media
+  copy, keeps 14) and `GET /export` of every table. A real backup of the
+  live lab was taken before the clicks-table migration first ran.
+- US-042: the public click app rejects junk codes before any store call,
+  resolves codes through a `tracking_codes` index (no more full-table
+  scans per hit), counts only the first hit per code+salted-IP hash in
+  30 minutes (replays logged `counted=0` for audit), redirects preview
+  bots read-only, sheds writes (never redirects) under floods with
+  bounded guard memory, runs the DB in WAL with a 30s busy timeout on
+  both apps, trusts X-Forwarded-For only behind the
+  `public_trust_proxy` setting and only the rightmost hop, and serves
+  redirects with no-store/no-referrer.
+- US-043: every fuzz harness rewritten against throwaway state; AST
+  tests ban real-DB imports (main_fuzzer) and blanket exception
+  swallowing. OPERATOR ACTION (GitHub settings, not code): enable
+  branch protection before ClusterFuzz bot PRs auto-merge — the four
+  harness commits on 2026-11-28 landed unreviewed, one of them opening
+  the real lab database from a fuzzer.
+- US-044: `PUT /settings/{key}` (allowlist, strict int) + a Catalog
+  panel; the missing `/settings` vite proxy entry the review caught is
+  fixed and the contract check now fails on any dashboard path no proxy
+  prefix covers.
+- US-045: `DEADINTERNET_TTS_COMMAND` — a local command (Windows SAPI,
+  espeak-ng, Piper) reads the beat text on stdin and writes WAV on
+  stdout; the timeout kills the whole process tree (proven with a real
+  stuck grandchild on this machine); the README SAPI example is verified
+  live including UTF-8 round-trip.
+- US-046: CI is a 4-leg matrix (ubuntu/windows × 3.12/3.13) with ffmpeg
+  on Windows and the contract check on every leg. Discovery: ubuntu
+  runners never had ffmpeg either, so the real-ffmpeg render tests were
+  silently skipped in CI until now. Stays In progress until a push is
+  observed green on both platforms.
+- US-047: the Post tab sequences its fetches (no stale clobber),
+  prefills from the newest publication, the reversal input busy-guards,
+  lineage parents render on Results, and `/results` serves null views
+  for never-measured rows ("—" in the UI).
+- US-048: startup migrations open with BEGIN IMMEDIATE (two-process
+  first boots can no longer double-backfill the click log or duplicate
+  renames — proven with real interleaving tests), legacy `captured_at`
+  values are normalized so history and "latest views" sort by real
+  time, and `_locked_write` recovers from a leaked open transaction.
+
+The closing opus review (opus-audit-2026-12-06-wave4.md) returned
+no-go with three P1s — the dead `/settings` proxy hidden by the green
+contract check, the Windows timeout that killed only the shell while
+the engine held the pipe, and leftmost-XFF trust minting fresh identities
+— all three fixed in this landing, plus the flood-guard caps, the dedupe
+index, and the admin app's busy timeout. Accepted and documented: the
+IP salt ships beside the hashes in exports/backups (treat exports as
+sensitive; salted IPv4 hashes are brute-forceable), and the live lab
+holds no pre-US-024 unsafe tracking codes (checked 2026-12-06). US-049
+carries the remaining test debts (contract rules as pytest, generic
+fuzz AST ban, backup-under-writer, first web tests).
+
 ## Collisions
 
 - Resolved. The `vendor-ig-tools` worktree carried its own `US-001` ("Gate
@@ -165,6 +235,7 @@ in the backlog above.
 - Definition of done: `definition-of-done.md`.
 - Archive: `archive/` (empty). Never delete it.
 - Landing reviews: `opus-reflexion-2026-11-19-wave2.md` (before the landing),
-  `opus-audit-2026-11-19-landing.md` (closing audit of c6d7614).
+  `opus-audit-2026-11-19-landing.md` (closing audit of c6d7614),
+  `opus-audit-2026-12-06-wave4.md` (closing audit of the wave-4 landing).
 - No Scrum pack existed when this register was created, so there is no `docs/agile/`.
 - Prior design docs live in `docs/superpowers/specs/`; the 2026-11-01 one drove the theme/niche/storyboard work already merged.

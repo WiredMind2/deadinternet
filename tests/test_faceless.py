@@ -1,6 +1,9 @@
 import io
+import os
 import shutil
 import subprocess
+import sys
+import time
 import wave
 from pathlib import Path
 
@@ -379,6 +382,7 @@ def test_unconfigured_tts_marks_render_failed(tmp_path: Path, monkeypatch):
         commands.append(list(cmd))
 
     monkeypatch.delenv(faceless.TTS_ENV_VAR, raising=False)
+    monkeypatch.delenv(faceless.TTS_COMMAND_ENV_VAR, raising=False)
     result = render(experiment, tmp_path, runner=runner, avatar_client=_UnusedAvatar())
 
     assert result.status is Status.render_failed
@@ -389,6 +393,7 @@ def test_unconfigured_tts_marks_render_failed(tmp_path: Path, monkeypatch):
 
 def test_env_speaker_refuses_without_a_key(monkeypatch):
     monkeypatch.delenv(faceless.TTS_ENV_VAR, raising=False)
+    monkeypatch.delenv(faceless.TTS_COMMAND_ENV_VAR, raising=False)
     with pytest.raises(RuntimeError, match="TTS is not configured"):
         faceless.env_speaker("line")
 
@@ -396,9 +401,199 @@ def test_env_speaker_refuses_without_a_key(monkeypatch):
 def test_env_speaker_still_refuses_with_a_key(monkeypatch):
     # A key alone is not a provider: the live call is wired by injection, the
     # same way the avatar client is.
+    monkeypatch.delenv(faceless.TTS_COMMAND_ENV_VAR, raising=False)
     monkeypatch.setenv(faceless.TTS_ENV_VAR, "secret")
     with pytest.raises(RuntimeError, match="provider call is not configured"):
         faceless.env_speaker("line")
+
+
+def test_env_speaker_prefers_the_command_over_the_key(monkeypatch):
+    monkeypatch.setenv(faceless.TTS_COMMAND_ENV_VAR, "local-engine --fast")
+    monkeypatch.setenv(faceless.TTS_ENV_VAR, "secret")
+    built: list[str] = []
+    speaker = _RecordingSpeaker()
+
+    def fake_factory(command):
+        built.append(command)
+        return speaker
+
+    monkeypatch.setattr(faceless, "command_speaker", fake_factory)
+
+    # The command adapter is the chosen speaker: the key stub is never asked,
+    # and the render hears the speaker the command factory built.
+    payload = faceless.env_speaker("Line one.")
+    assert built == ["local-engine --fast"]
+    assert speaker.spoken == ["Line one."]
+    assert payload == _silence(1.0)
+
+
+def test_command_speaker_speaks_through_a_real_command():
+    command = (
+        f'"{sys.executable}" -c '
+        '"import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"'
+    )
+
+    payload = faceless.command_speaker(command)("hello beat")
+
+    # The spoken text went in on stdin, the audio bytes came back on stdout.
+    assert payload == b"hello beat"
+
+
+def test_command_speaker_runs_through_the_shell_with_a_timeout(monkeypatch):
+    captured: dict = {}
+
+    class _FakeProc:
+        pid = 777
+        returncode = 0
+
+        def communicate(self, _input=None, timeout=None):
+            captured["input"] = _input
+            captured["timeout"] = timeout
+            return b"RIFF-audio", b""
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured.update(kwargs)
+        return _FakeProc()
+
+    monkeypatch.setattr(faceless.subprocess, "Popen", fake_popen)
+
+    payload = faceless.command_speaker("tts-engine --fast")("hello")
+
+    assert payload == b"RIFF-audio"
+    assert captured["cmd"] == "tts-engine --fast"
+    # A shell command: flags and quoting belong to the operator.
+    assert captured["shell"] is True
+    assert captured["input"] == "hello".encode("utf-8")
+    # The engine run is bounded by the same discipline as ffmpeg.
+    assert captured["timeout"] == faceless.RENDER_TIMEOUT_SEC
+    # On POSIX the shell leads its own process group, so the tree dies
+    # with one signal.
+    assert captured["start_new_session"] == (os.name != "nt")
+
+
+def test_command_speaker_names_command_and_status_on_failure():
+    command = f'"{sys.executable}" -c "import sys; sys.exit(3)"'
+
+    with pytest.raises(RuntimeError, match="exited with status 3") as exc_info:
+        faceless.command_speaker(command)("line")
+
+    # The failure names the command itself (embedded via repr).
+    assert repr(command) in str(exc_info.value)
+
+
+def test_command_speaker_names_command_on_empty_output():
+    command = f'"{sys.executable}" -c "import sys"'
+
+    with pytest.raises(RuntimeError, match="wrote no audio on stdout") as exc_info:
+        faceless.command_speaker(command)("line")
+
+    # The failure names the command itself (embedded via repr).
+    assert repr(command) in str(exc_info.value)
+
+
+def test_command_speaker_timeout_kills_the_tree_and_names_the_command(monkeypatch):
+    calls: list = []
+
+    class _WedgedProc:
+        pid = 4242
+
+        def communicate(self, _input=None, timeout=None):
+            raise subprocess.TimeoutExpired("wedged-engine", timeout)
+
+    def fake_popen(cmd, **kwargs):
+        return _WedgedProc()
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(faceless.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(faceless.subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError, match="wedged-engine") as exc_info:
+        faceless.command_speaker("wedged-engine")("line")
+
+    assert "timed out" in str(exc_info.value)
+    # The whole tree was asked to die by pid, not just the shell.
+    assert ["taskkill", "/F", "/T", "/PID", "4242"] in calls
+
+
+def test_stuck_engine_grandchild_is_killed_within_the_bound(monkeypatch):
+    # shell=True makes the shell the direct child and the sleeping engine a
+    # grandchild holding the stdout pipe: killing the shell alone leaves the
+    # render thread blocked on the reader until the engine exits, so the
+    # tree must die with the timeout. Runs for real, no fakes.
+    monkeypatch.setattr(faceless, "RENDER_TIMEOUT_SEC", 2)
+    command = f'"{sys.executable}" -c "import time; time.sleep(90)"'
+
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match="timed out"):
+        faceless.command_speaker(command)("line")
+    elapsed = time.monotonic() - started
+
+    # Without the tree kill this waits out the engine's own 90s sleep.
+    assert elapsed < 30
+
+
+def _engine_command() -> str:
+    """A synthetic local engine: one second of silence as a real wav."""
+    code = (
+        "import sys, io, wave;"
+        "buf = io.BytesIO();"
+        "wav = wave.open(buf, 'wb');"
+        "wav.setnchannels(1);"
+        "wav.setsampwidth(2);"
+        "wav.setframerate(44100);"
+        "wav.writeframes(b'\\x00\\x00' * 44100);"
+        "wav.close();"
+        "sys.stdout.buffer.write(buf.getvalue())"
+    )
+    return f'"{sys.executable}" -c "{code}"'
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg is not installed")
+def test_env_command_speaks_every_beat_with_real_ffmpeg(tmp_path: Path, monkeypatch):
+    experiment = _rendering()
+    _write_board(
+        tmp_path, experiment, _beats(("One second of speech.", ""), ("Another beat.", ""))
+    )
+    monkeypatch.setenv(faceless.TTS_COMMAND_ENV_VAR, _engine_command())
+    monkeypatch.delenv(faceless.TTS_ENV_VAR, raising=False)
+
+    result = render(
+        experiment,
+        tmp_path,
+        runner=faceless.default_runner,
+        avatar_client=_UnusedAvatar(),
+    )
+
+    assert result.status is Status.in_review
+    output = tmp_path / f"{experiment.id}.mp4"
+    assert Path(result.file_path) == output
+    # Every beat was synthesized through the command adapter.
+    stills = tmp_path / f"{experiment.id}.stills"
+    assert (stills / "001.audio").read_bytes().startswith(b"RIFF")
+    assert (stills / "002.audio").read_bytes().startswith(b"RIFF")
+    # The render's timing follows the command's audio: two one-second beats.
+    probed = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(output),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=120,
+    )
+    assert abs(float(probed.stdout.strip()) - 2.0) < 0.25
 
 
 def test_non_wav_audio_is_measured_by_ffprobe(tmp_path: Path, monkeypatch):

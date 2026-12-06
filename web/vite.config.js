@@ -19,6 +19,7 @@ export default defineConfig({
       "/niches": { target: api },
       "/offers": { target: api },
       "/tracking-code-renames": { target: api },
+      "/settings": { target: api },
       "/r": { target: api },
     },
   },

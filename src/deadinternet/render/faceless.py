@@ -1,5 +1,6 @@
 import io
 import os
+import signal
 import subprocess
 import wave
 from collections.abc import Callable
@@ -23,6 +24,9 @@ RENDER_TIMEOUT_SEC = 10 * 60
 # Env gates mirror the avatar provider (runtime.py): without a provider the
 # render fails with a reason instead of shipping a silent black file.
 TTS_ENV_VAR = "DEADINTERNET_TTS_API_KEY"
+# A local engine beats the stub: a command that reads the beat's spoken text
+# on stdin and writes WAV bytes on stdout speaks today, no cloud key needed.
+TTS_COMMAND_ENV_VAR = "DEADINTERNET_TTS_COMMAND"
 CAPTION_FONT_ENV_VAR = "DEADINTERNET_CAPTION_FONT"
 
 # "bold" is the only caption_style value the domain names today
@@ -46,7 +50,86 @@ def default_runner(cmd: list[str]) -> None:
     subprocess.run(cmd, check=True, timeout=RENDER_TIMEOUT_SEC)
 
 
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    # A stuck engine grandchild keeps the stdout pipe open: killing the shell
+    # alone would leave the render thread blocked on the reader until the
+    # engine happens to exit.
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                check=False,
+                timeout=RENDER_TIMEOUT_SEC,
+            )
+        except (OSError, subprocess.SubprocessError):
+            proc.kill()
+    else:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except ProcessLookupError:
+            pass  # the tree is already gone
+
+
+def command_speaker(command: str) -> Speaker:
+    """Wrap a local TTS command: spoken text on stdin, WAV bytes on stdout.
+
+    The string runs through the system shell (cmd.exe on Windows, /bin/sh
+    elsewhere), so it can carry the flags and quoted paths the engine needs.
+    The command comes from the operator's own environment, the same trust
+    level as PATH.
+    """
+
+    def speak(text: str) -> bytes:
+        try:
+            # Popen, not run(): run() would kill only the shell on timeout
+            # and then reap with an unbounded communicate(), which a
+            # grandchild holding the stdout pipe can wedge forever.
+            proc = subprocess.Popen(
+                command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                shell=True,
+                # On POSIX the shell starts its own process group, so the
+                # tree dies with one signal.
+                start_new_session=os.name != "nt",
+            )
+        except OSError as exc:
+            raise RuntimeError(f"TTS command {command!r} could not run") from exc
+        try:
+            stdout, _stderr = proc.communicate(
+                text.encode("utf-8"), timeout=RENDER_TIMEOUT_SEC
+            )
+        except subprocess.TimeoutExpired as exc:
+            _kill_process_tree(proc)
+            try:
+                # The tree is dead, so the pipes close and this returns at
+                # once; the bound keeps a taskkill-less machine from
+                # wedging the render thread forever anyway.
+                proc.communicate(timeout=RENDER_TIMEOUT_SEC)
+            except subprocess.SubprocessError:
+                pass
+            raise RuntimeError(
+                f"TTS command {command!r} timed out after {RENDER_TIMEOUT_SEC}s"
+            ) from exc
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"TTS command {command!r} exited with status {proc.returncode}"
+            )
+        if not stdout:
+            raise RuntimeError(f"TTS command {command!r} wrote no audio on stdout")
+        return stdout
+
+    return speak
+
+
 def env_speaker(text: str) -> bytes:
+    # The command wins over the API-key stub: a local engine speaks today,
+    # the cloud call is still unwired.
+    command = os.environ.get(TTS_COMMAND_ENV_VAR)
+    if command:
+        return command_speaker(command)(text)
     if not os.environ.get(TTS_ENV_VAR):
         raise RuntimeError(f"TTS is not configured ({TTS_ENV_VAR})")
     raise RuntimeError("TTS provider call is not configured")
