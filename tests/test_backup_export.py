@@ -105,6 +105,53 @@ def test_backup_keeps_only_the_newest_fourteen(monkeypatch, tmp_path):
     assert (backups / "operator-notes").is_dir()
 
 
+def test_backup_captures_committed_work_while_a_writer_stays_open(monkeypatch, tmp_path):
+    """US-049: a backup taken under a live writer.
+
+    The lab's server process keeps its store open, so a commit can sit in
+    the -wal file (checkpointing waits for the last connection to close).
+    A file copy would miss that work; the sqlite backup API must not.
+    The writer also parks an uncommitted row in an open transaction, and
+    only the committed one may reach the snapshot.
+    """
+    db = _point_db_at(monkeypatch, tmp_path)
+    store = _seeded_store(tmp_path)  # stays open: the running server's handle
+    try:
+        writer = sqlite3.connect(str(db))
+        try:
+            writer.execute(
+                "INSERT INTO settings (key, value) VALUES ('probe-committed', 'wal-only')"
+            )
+            writer.commit()
+            # Nothing has checkpointed: the commit lives only in the -wal
+            # file while both connections stay open.
+            assert b"wal-only" not in db.read_bytes()
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute(
+                "INSERT INTO settings (key, value) VALUES ('probe-uncommitted', 'no')"
+            )
+
+            backup()
+        finally:
+            writer.rollback()
+            writer.close()
+    finally:
+        store.close()
+
+    snapshots = list((db.parent / "backups").glob("deadinternet-*"))
+    assert len(snapshots) == 1
+    backup_db = snapshots[0] / "deadinternet.sqlite"
+    check = sqlite3.connect(f"file:{backup_db.as_posix()}?mode=ro", uri=True)
+    try:
+        settings = dict(check.execute("SELECT key, value FROM settings"))
+        experiment_rows = check.execute("SELECT COUNT(*) FROM experiments").fetchone()[0]
+    finally:
+        check.close()
+    assert settings.get("probe-committed") == "wal-only"
+    assert "probe-uncommitted" not in settings
+    assert experiment_rows == 1
+
+
 def test_export_serves_every_table_and_every_row(tmp_path):
     store = _seeded_store(tmp_path)
     with TestClient(create_app(store)) as client:

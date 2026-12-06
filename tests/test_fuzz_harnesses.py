@@ -201,3 +201,79 @@ def test_no_harness_swallows_every_exception(path):
         for part in text.replace("(", ",").replace(")", ",").split(","):
             if part.strip() in {"Exception", "BaseException"}:
                 pytest.fail(f"{path.name} catches {part.strip()}")
+
+
+# Every .py under fuzz/, not only the *_fuzzer.py harnesses, so a future
+# ClusterFuzz scaffold fails these generic bans the moment it lands.
+FUZZ_PY_PATHS = sorted(FUZZ.glob("*.py"))
+
+
+def _docstring_constants(tree) -> set[int]:
+    """ids() of the Constant nodes that hold docstrings.
+
+    A docstring may NAME the real tree (main_fuzzer.py's promise that a
+    fuzz run never opens data/deadinternet.sqlite); only code may not
+    reference it.
+    """
+    found: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            body = getattr(node, "body", None)
+            if (
+                body
+                and isinstance(body[0], ast.Expr)
+                and isinstance(body[0].value, ast.Constant)
+                and isinstance(body[0].value.value, str)
+            ):
+                found.add(id(body[0].value))
+    return found
+
+
+def _dotted_name(node):
+    """`deadinternet.__main__` from an Attribute/Name chain, else None."""
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        parts.append(node.id)
+        return ".".join(reversed(parts))
+    return None
+
+
+@pytest.mark.parametrize("path", FUZZ_PY_PATHS, ids=lambda path: path.stem)
+def test_no_harness_references_the_real_lab_tree(path):
+    """US-049 AC2: generic bans across every fuzz/ .py file — no import or
+    reference of the CLI entrypoint (deadinternet.__main__), of its
+    database-path helper (_db_path), and no code string touching the
+    repo's data/ tree. Today only main_fuzzer is specifically banned; this
+    test generalizes the ban so any future harness is covered at birth."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    docstrings = _docstring_constants(tree)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                assert alias.name != "deadinternet.__main__", (
+                    f"{path.name} imports deadinternet.__main__"
+                )
+                assert alias.name != "_db_path", f"{path.name} imports _db_path"
+        if isinstance(node, ast.ImportFrom):
+            assert node.module != "deadinternet.__main__", (
+                f"{path.name} imports from deadinternet.__main__"
+            )
+        if isinstance(node, ast.Name):
+            assert node.id != "_db_path", f"{path.name} references _db_path"
+        if isinstance(node, ast.Attribute):
+            assert node.attr != "_db_path", f"{path.name} references _db_path"
+            assert _dotted_name(node) != "deadinternet.__main__", (
+                f"{path.name} references deadinternet.__main__"
+            )
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if id(node) in docstrings:
+                continue
+            assert "deadinternet.__main__" not in node.value, (
+                f"{path.name} names deadinternet.__main__ in a code string"
+            )
+            assert "data/" not in node.value, (
+                f"{path.name} names the data/ tree in a code string"
+            )

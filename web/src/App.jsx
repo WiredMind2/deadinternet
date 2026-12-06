@@ -197,6 +197,14 @@ function splitIds(value) {
     .filter(Boolean);
 }
 
+export function shownRenderCap(raw) {
+  // A stored cap of 0 is a real cap (render nothing today); only a
+  // missing or unparseable value falls back to the default 8 (US-044:
+  // the line must show the stored value).
+  const cap = Number(raw);
+  return Number.isFinite(cap) ? cap : 8;
+}
+
 function moneyPayload(kind, platform, trackingCode, merchant, offerUrl) {
   if (kind === "affiliate") {
     return { kind, tracking_code: trackingCode.trim(), merchant: merchant.trim() };
@@ -259,6 +267,31 @@ function emptyPlatformRow() {
     shares: "",
     publication: null,
   };
+}
+
+export function mergePublicationRows(existing, list) {
+  // The list arrives oldest-first. The newest row per platform wins the
+  // pick (US-040) and prefills account_id and URL (US-047): the old
+  // first-wins pass could prefill a manual_needed save with an older
+  // posted row's URL — a save that 409s on the unique url. Values the
+  // operator already typed still win over the fetch.
+  const next = { ...existing };
+  const picked = {};
+  for (const publication of list) {
+    const platform = publication.platform;
+    if (!next[platform]) continue;
+    picked[platform] = publication;
+  }
+  for (const publication of Object.values(picked)) {
+    const platform = publication.platform;
+    next[platform] = {
+      ...next[platform],
+      account_id: next[platform].account_id || publication.account_id || "",
+      url: next[platform].url || publication.post_url || "",
+      publication,
+    };
+  }
+  return next;
 }
 
 function Facts({ rows }) {
@@ -587,6 +620,40 @@ function StoryboardEditor({ experiment, onChanged }) {
   );
 }
 
+export function ReversalForm({ entry, busy, note, onNoteChange, onConfirm, onCancel }) {
+  return (
+    <>
+      <input
+        type="text"
+        value={note}
+        placeholder="why it was mis-entered"
+        aria-label={`Reversal note for entry ${entry.id}`}
+        onChange={(event) => onNoteChange(event.target.value)}
+        onKeyDown={(event) => {
+          // Enter must confirm the reversal, not submit
+          // the payout form this row lives in. A second
+          // Enter while one reversal is in flight is
+          // ignored (US-047): it used to double-POST and
+          // paint a misleading "already reversed" 409
+          // after a success.
+          if (event.key === "Enter") {
+            event.preventDefault();
+            if (!busy) onConfirm();
+          }
+        }}
+        disabled={Boolean(busy)}
+        spellCheck={false}
+      />
+      <button type="button" onClick={onConfirm} disabled={Boolean(busy)}>
+        Reverse it
+      </button>
+      <button type="button" onClick={onCancel} disabled={Boolean(busy)}>
+        Cancel
+      </button>
+    </>
+  );
+}
+
 function RevenuePanel({ experiment, onChanged }) {
   const [amount, setAmount] = useState("");
   const [note, setNote] = useState("");
@@ -744,46 +811,17 @@ function RevenuePanel({ experiment, onChanged }) {
                         <span className="meta">reversed by #{reversedBy.get(entry.id)}</span>
                       ) : Number(entry.amount_cents) > 0 ? (
                         reversing === entry.id ? (
-                          <>
-                            <input
-                              type="text"
-                              value={reverseNote}
-                              placeholder="why it was mis-entered"
-                              aria-label={`Reversal note for entry ${entry.id}`}
-                              onChange={(event) => setReverseNote(event.target.value)}
-                              onKeyDown={(event) => {
-                                // Enter must confirm the reversal, not submit
-                                // the payout form this row lives in. A second
-                                // Enter while one reversal is in flight is
-                                // ignored (US-047): it used to double-POST and
-                                // paint a misleading "already reversed" 409
-                                // after a success.
-                                if (event.key === "Enter") {
-                                  event.preventDefault();
-                                  if (!busy) reverseEntry(entry);
-                                }
-                              }}
-                              disabled={Boolean(busy)}
-                              spellCheck={false}
-                            />
-                            <button
-                              type="button"
-                              onClick={() => reverseEntry(entry)}
-                              disabled={Boolean(busy)}
-                            >
-                              Reverse it
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setReversing(null);
-                                setReverseNote("");
-                              }}
-                              disabled={Boolean(busy)}
-                            >
-                              Cancel
-                            </button>
-                          </>
+                          <ReversalForm
+                            entry={entry}
+                            busy={busy}
+                            note={reverseNote}
+                            onNoteChange={setReverseNote}
+                            onConfirm={() => reverseEntry(entry)}
+                            onCancel={() => {
+                              setReversing(null);
+                              setReverseNote("");
+                            }}
+                          />
                         ) : (
                           <button
                             type="button"
@@ -1180,7 +1218,7 @@ function Post({ experiments, selectedId, onSelect, onChanged, loadError }) {
   useEffect(() => {
     if (!selected?.id) return undefined;
     const seq = ++pubLoadSeqRef.current;
-    api(`/experiments/${encodeURIComponent(selected.id)}/publications`)
+      api(`/experiments/${encodeURIComponent(selected.id)}/publications`)
       .then((data) => {
         if (seq !== pubLoadSeqRef.current) return;
         const list = unwrapList(data);
@@ -1190,29 +1228,7 @@ function Post({ experiments, selectedId, onSelect, onChanged, loadError }) {
             instagram: emptyPlatformRow(),
             youtube: emptyPlatformRow(),
           };
-          const next = { ...existing };
-          // The list arrives oldest-first. The newest row per platform
-          // wins the pick (US-040) and prefills account_id and URL
-          // (US-047): the old first-wins pass could prefill a
-          // manual_needed save with an older posted row's URL — a save
-          // that 409s on the unique url. Values the operator already
-          // typed still win over the fetch.
-          const picked = {};
-          for (const publication of list) {
-            const platform = publication.platform;
-            if (!next[platform]) continue;
-            picked[platform] = publication;
-          }
-          for (const publication of Object.values(picked)) {
-            const platform = publication.platform;
-            next[platform] = {
-              ...next[platform],
-              account_id: next[platform].account_id || publication.account_id || "",
-              url: next[platform].url || publication.post_url || "",
-              publication,
-            };
-          }
-          return { ...current, [selected.id]: next };
+          return { ...current, [selected.id]: mergePublicationRows(existing, list) };
         });
       })
       .catch((err) => {
@@ -1825,7 +1841,7 @@ function Proposals({ drafts, setDrafts, onAccepted }) {
   );
 }
 
-function Catalog({ onBuilt }) {
+export function Catalog({ onBuilt }) {
   const [hints, setHints] = useState({ themes: [], niches: [], voices: [], presenters: [], hooks: [], offers: [] });
   const [renderCap, setRenderCap] = useState(8);
   const [renderCapInput, setRenderCapInput] = useState("");
@@ -1849,11 +1865,7 @@ function Catalog({ onBuilt }) {
     try {
       const data = await api("/catalog");
       setHints(normalizeCatalog(data));
-      // A stored cap of 0 is a real cap (render nothing today); only a
-      // missing or unparseable value falls back to the default 8
-      // (US-044: the line must show the stored value).
-      const cap = Number(data.render_cap);
-      const shown = Number.isFinite(cap) ? cap : 8;
+      const shown = shownRenderCap(data.render_cap);
       setRenderCap(shown);
       setRenderCapInput(String(shown));
       setCatalogMissing(false);
