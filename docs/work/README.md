@@ -199,8 +199,11 @@ US-041..US-048 with its review folded in:
 - US-046: CI is a 4-leg matrix (ubuntu/windows × 3.12/3.13) with ffmpeg
   on Windows and the contract check on every leg. Discovery: ubuntu
   runners never had ffmpeg either, so the real-ffmpeg render tests were
-  silently skipped in CI until now. Stays In progress until a push is
-  observed green on both platforms.
+  silently skipped in CI until now. Stays In progress: the wave-4 push
+  revealed the GitHub account is billing-locked (every job dies in ~3s
+  with "account is locked due to a billing issue"; runs have failed this
+  way since at least 2026-11-28). OPERATOR ACTION: resolve the GitHub
+  billing issue, push any commit, and the matrix can be observed.
 - US-047: the Post tab sequences its fetches (no stale clobber),
   prefills from the newest publication, the reversal input busy-guards,
   lineage parents render on Results, and `/results` serves null views
